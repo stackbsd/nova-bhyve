@@ -61,6 +61,17 @@ class PrefixAssertionTestCase(unittest.TestCase):
             )
         run.assert_not_called()
 
+    def test_a_recursive_destroy_takes_the_snapshots(self):
+        """A recursive destroy_volume passes -r to zfs."""
+        with (
+            mock.patch.object(zfs, "exists", return_value=True),
+            mock.patch.object(zfs, "run") as run,
+        ):
+            zfs.destroy_volume("tank/nova/images/abc", recursive=True)
+        run.assert_called_once_with(
+            "destroy", "-r", "tank/nova/images/abc", dataset="tank/nova/images/abc"
+        )
+
 
 class VolsizeTestCase(unittest.TestCase):
     """Volume size alignment."""

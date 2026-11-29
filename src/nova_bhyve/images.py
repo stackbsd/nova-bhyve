@@ -280,8 +280,8 @@ def remove_image(image_id):
 
 def destroy_cache(image_id):
     """Remove an image from the cache."""
-    zfs.destroy_deferred(base_snapshot(image_id))
-    zfs.destroy_volume(image_dataset(image_id))
+    # recursive as a snapshot taken outside nova blocks a plain destroy
+    zfs.destroy_volume(image_dataset(image_id), recursive=True)
 
 
 def ensure_cached(context, image_meta, flavor_bytes=None):
