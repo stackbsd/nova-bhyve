@@ -217,14 +217,15 @@ def destroy_deferred(snapshot_name):
     run("destroy", "-d", snapshot_name, dataset=snapshot_name)
 
 
-def destroy_volume(dataset):
+def destroy_volume(dataset, recursive=False):
     """Delete a zvol."""
     assert_under_root(dataset)
     if not exists(dataset):
         LOG.info("volume %s already gone", dataset)
         return
     LOG.info("destroying volume %s", dataset)
-    run("destroy", dataset, dataset=dataset)
+    args = ("-r", dataset) if recursive else (dataset,)
+    run("destroy", *args, dataset=dataset)
 
 
 def destroy_volume_and_snapshots(dataset):
