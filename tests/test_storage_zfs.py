@@ -165,7 +165,9 @@ class RollbackTestCase(unittest.TestCase):
         with mock.patch.object(zfs, "run", side_effect=[self.busy, ""]) as run:
             zfs.rollback("tank/nova/a", "s")
         self.assertEqual(2, run.call_count)
-        run.assert_called_with("rollback", "tank/nova/a@s", dataset="tank/nova/a@s")
+        run.assert_called_with(
+            "rollback", "-r", "tank/nova/a@s", dataset="tank/nova/a@s"
+        )
 
     def test_other_errors_are_not_retried(self):
         """A failure other than busy raises at once."""

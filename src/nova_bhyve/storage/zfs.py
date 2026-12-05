@@ -270,7 +270,8 @@ def rollback(dataset, name):
     assert_under_root(dataset)
     full = "%s@%s" % (dataset, name)
     LOG.info("rolling %(dataset)s back to %(snap)s", {"dataset": dataset, "snap": full})
+    # -r as a newer snapshot taken outside nova blocks a plain rollback
     retry_while_busy(
         "rolling %s back" % dataset,
-        functools.partial(run, "rollback", full, dataset=full),
+        functools.partial(run, "rollback", "-r", full, dataset=full),
     )
