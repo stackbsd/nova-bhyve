@@ -337,13 +337,13 @@ class DirectMachine(machine.Machine):
         """Wait for the instance to be running."""
         deadline = time.time() + START_WAIT_SECONDS
         while True:
-            state, reason = self.state(uuid)
-            if state == power_state.RUNNING:
+            # a live supervisor alone would hide a bhyve that fails at once
+            if pid_alive(self._read_pid(uuid, BHYVE_PID)):
                 return
             if self._read_exit(uuid) is not None:
                 raise exception.MachineError(
                     uuid=uuid,
-                    reason="exited while starting (%s)" % reason,
+                    reason="exited while starting (%s)" % self.state(uuid)[1],
                 )
             if time.time() > deadline:
                 raise exception.MachineError(
@@ -540,6 +540,10 @@ class DirectMachine(machine.Machine):
             if reason in CLEAN_EXITS:
                 return power_state.SHUTDOWN, "guest %s" % reason
             return power_state.CRASHED, "guest stopped: %s" % reason
+
+        # nova stops a guest that reads as shut down while it is being reset
+        if privsep.supervisor_running(uuid_dir(uuid), uuid):
+            return power_state.RUNNING, "supervisor restarting bhyve"
 
         # vmm is there but no supervisor or bhyve, must have crashed
         if self._vmm_present(uuid):
