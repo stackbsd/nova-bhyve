@@ -135,6 +135,10 @@ class StateTestCase(unittest.TestCase):
         self.dir = os.path.join(self.tmp.name, self.uuid)
         os.makedirs(self.dir)
         self.machine = direct.DirectMachine()
+        self.supervisor_running = mock.patch.object(
+            direct.privsep, "supervisor_running", return_value=False
+        ).start()
+        self.addCleanup(mock.patch.stopall)
 
     def _define(self):
         """Persist a spec for the test instance."""
@@ -206,6 +210,22 @@ class StateTestCase(unittest.TestCase):
         """Nothing at all reads as SHUTDOWN."""
         self._define()
         self.assertEqual(power_state.SHUTDOWN, self.machine.state(self.uuid)[0])
+
+    def test_live_supervisor_without_a_verdict_is_running(self):
+        """A supervisor between two bhyve runs reads as RUNNING."""
+        self._define()
+        self.supervisor_running.return_value = True
+        state, reason = self.machine.state(self.uuid)
+        self.assertEqual(power_state.RUNNING, state)
+        self.assertIn("supervisor", reason)
+
+    def test_verdict_wins_over_a_live_supervisor(self):
+        """A supervisor still exiting after its verdict reads as stopped."""
+        self._define()
+        self._write("exit.status", "poweroff\n")
+        self.supervisor_running.return_value = True
+        self.assertEqual(power_state.SHUTDOWN, self.machine.state(self.uuid)[0])
+        self.supervisor_running.assert_not_called()
 
     def test_dead_pid_falls_through_to_the_verdict(self):
         """A stale pidfile does not read as RUNNING."""
@@ -312,6 +332,19 @@ class StartTestCase(unittest.TestCase):
                 self.machine.start(self.uuid)
         self.assertIn("did not start", str(ctx.exception))
 
+    def test_start_waits_for_bhyve_and_not_only_its_supervisor(self):
+        """A live supervisor with no bhyve pid does not end the wait."""
+
+        def launched(*_args, **_kwargs):
+            self.supervisor_running.return_value = True
+
+        self.start_domain.side_effect = launched
+        clock = iter([0, 0, 0, direct.START_WAIT_SECONDS + 1])
+        with mock.patch.object(direct.time, "time", lambda: next(clock)):
+            with self.assertRaises(direct.exception.MachineError) as ctx:
+                self.machine.start(self.uuid)
+        self.assertIn("did not start", str(ctx.exception))
+
     def test_start_clears_the_previous_verdict(self):
         """A stale verdict from the last run must not fail this start."""
         self._write("exit.status", "poweroff\n")
@@ -331,6 +364,7 @@ class StartTestCase(unittest.TestCase):
 
     def test_start_waits_for_the_previous_supervisor_to_exit(self):
         """A supervisor still exiting delays the launch until it is gone."""
+        self._write("exit.status", "poweroff\n")
         self.supervisor_running.side_effect = [True, True, False]
 
         def launched(*_args, **_kwargs):
@@ -344,6 +378,7 @@ class StartTestCase(unittest.TestCase):
 
     def test_start_raises_when_the_previous_supervisor_never_exits(self):
         """A supervisor that outlives the timeout fails the start."""
+        self._write("exit.status", "poweroff\n")
         self.supervisor_running.return_value = True
         clock = iter([0, CONF.bhyve.destroy_timeout + 1])
         with mock.patch.object(direct.time, "time", lambda: next(clock)):
@@ -380,9 +415,29 @@ class StopTestCase(unittest.TestCase):
         self.sleep = mock.patch.object(direct.time, "sleep").start()
         self.addCleanup(mock.patch.stopall)
 
+    def _guest_stops(self, *_args, **_kwargs):
+        """Remove the pidfile and record a verdict as the supervisor does."""
+        os.unlink(self.pidfile)
+        with open(os.path.join(self.dir, "exit.status"), "w") as handle:
+            handle.write("poweroff\n")
+
+    def test_destroy_signals_a_supervisor_that_is_restarting_bhyve(self):
+        """A guest caught between two bhyve runs is still stopped."""
+        os.unlink(self.pidfile)
+
+        def killed(*_args, **_kwargs):
+            with open(os.path.join(self.dir, "exit.status"), "w") as handle:
+                handle.write("signal 9\n")
+
+        self.stop_domain.side_effect = killed
+        self.supervisor_running.side_effect = [True, False]
+        self.machine.destroy(self.uuid)
+        self.stop_domain.assert_called_once_with(self.dir, self.uuid, graceful=False)
+        self.reap_vm.assert_called_once_with(self.uuid)
+
     def test_destroy_waits_for_the_supervisor_after_bhyve_is_gone(self):
         """The vmm object is reclaimed only after the supervisor exits."""
-        self.stop_domain.side_effect = lambda *a, **kw: os.unlink(self.pidfile)
+        self.stop_domain.side_effect = self._guest_stops
         self.supervisor_running.side_effect = [True, True, False]
         self.reap_vm.side_effect = lambda _uuid: self.assertEqual(
             3, self.supervisor_running.call_count
@@ -394,7 +449,7 @@ class StopTestCase(unittest.TestCase):
 
     def test_destroy_gives_up_on_a_supervisor_after_the_timeout(self):
         """A supervisor that never exits does not block the reclaim."""
-        self.stop_domain.side_effect = lambda *a, **kw: os.unlink(self.pidfile)
+        self.stop_domain.side_effect = self._guest_stops
         self.supervisor_running.return_value = True
         clock = iter([0, CONF.bhyve.destroy_timeout + 1])
         with mock.patch.object(direct.time, "time", lambda: next(clock)):
@@ -412,7 +467,7 @@ class StopTestCase(unittest.TestCase):
 
     def test_shutdown_waits_for_the_supervisor_after_the_guest_stops(self):
         """A graceful stop returns only after the supervisor exits."""
-        self.stop_domain.side_effect = lambda *a, **kw: os.unlink(self.pidfile)
+        self.stop_domain.side_effect = self._guest_stops
         self.supervisor_running.side_effect = [True, False]
         self.machine.shutdown(self.uuid, 30)
         self.stop_domain.assert_called_once_with(self.dir, self.uuid, graceful=True)

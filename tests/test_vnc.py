@@ -69,6 +69,9 @@ class PortAllocationTestCase(unittest.TestCase):
         self.addCleanup(CONF.clear_override, "instances_path")
         self.machine = direct.DirectMachine()
         mock.patch.object(direct.shutil, "copyfile").start()
+        mock.patch.object(
+            direct.privsep, "supervisor_running", return_value=False
+        ).start()
         self.addCleanup(mock.patch.stopall)
 
     def test_define_allocates_the_lowest_free_port(self):
