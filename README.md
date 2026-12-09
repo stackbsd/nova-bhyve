@@ -17,12 +17,14 @@ An OpenStack Nova compute driver that runs instances as [bhyve](https://bhyve.or
 - Boot from cinder volumes, local or over iSCSI
 - Cold attach of network interfaces
 - Instance snapshot and upload to Glance
+- Rebuild of image-backed instances onto a new image
 - Nova image cache manager support to prune cache when no longer needed
 - Resize on the same host, and cold migration between hosts using `zfs send` over ssh
 
 ### Limitations
 
 - Live migration is not supported yet by bhyve, so is not implemented in this driver
+- Rebuild onto a new image is only supported for image-backed instances, not volume-backed ones
 - Ephemeral and swap disks are attached unformatted, the guest has to create the filesystem or swap area
 - A volume extended while attached shows its new size to the guest after the next start
 

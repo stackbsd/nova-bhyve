@@ -1156,9 +1156,63 @@ class BhyveDriver(driver.ComputeDriver):
     def unrescue(self, *args, **kwargs):
         """Rescue is unsupported."""
 
-    @unsupported
-    def rebuild(self, *args, **kwargs):
-        """Rebuild is unsupported."""
+    @log_call
+    def rebuild(
+        self,
+        context,
+        instance,
+        image_meta,
+        injected_files,
+        admin_password,
+        allocations,
+        bdms,
+        detach_block_devices,
+        attach_block_devices,
+        network_info=None,
+        evacuate=False,
+        block_device_info=None,
+        preserve_ephemeral=False,
+        accel_uuids=None,
+        reimage_boot_volume=False,
+    ):
+        """Rebuild the root disk of an instance from a new image."""
+        if reimage_boot_volume:
+            raise exception.BhyveDriverError(
+                reason="rebuilding a volume-backed instance is not supported"
+            )
+
+        uuid = instance.uuid
+        flavor_bytes = instance.flavor.root_gb * units.Gi
+
+        detach_block_devices(context, bdms)
+        self._machine.shutdown(uuid, CONF.bhyve.shutdown_timeout_graceful)
+        self._machine.undefine(uuid)
+
+        try:
+            # replace the root zvol with a clone of the new image's base
+            base, _size = images.ensure_cached(context, image_meta, flavor_bytes)
+            zfs.destroy_volume_and_snapshots(zfs.instance_dataset(uuid))
+            zfs.clone(base, zfs.instance_dataset(uuid))
+            if flavor_bytes > zfs.volsize_bytes(zfs.instance_dataset(uuid)):
+                zfs.set_volsize(zfs.instance_dataset(uuid), flavor_bytes)
+
+            # recreate the local disks at the new flavor's sizes
+            if not preserve_ephemeral:
+                for dataset in zfs.local_disks(uuid):
+                    zfs.destroy_volume_and_snapshots(dataset)
+                self._sync_local_disks(instance, block_device_info)
+
+            # rebuild the config drive and redefine the domain with the new image
+            self._make_config_drive(
+                instance, injected_files, admin_password, network_info
+            )
+            self._define_domain(instance, block_device_info, network_info)
+            self._machine.start(uuid)
+            attach_block_devices(context, bdms)
+        except Exception:
+            LOG.exception("rebuild of %s failed, rolling back", uuid)
+            self._teardown(uuid)
+            raise
 
     @unsupported
     def trigger_crash_dump(self, *args, **kwargs):
