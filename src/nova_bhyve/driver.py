@@ -1,6 +1,7 @@
 """Nova ComputeDriver interface for bhyve."""
 
 import functools
+import inspect
 import os
 import platform
 import tempfile
@@ -48,6 +49,9 @@ RESIZE_SNAPSHOT = "nova-resize"
 EPHEMERAL_DISK = "eph%d"
 SWAP_DISK = "swap"
 
+SECRET_ARGS = ("admin_password", "injected_files", "new_pass")
+REDACTED = "<redacted>"
+
 
 # TODO: should describe, log_call, unsupported, tail_file be in a utils module?
 def describe(value):
@@ -64,15 +68,27 @@ def describe(value):
         return type(value).__name__
 
 
+def describe_call(method, args, kwargs):
+    """Return a description of a driver call's arguments without secrets."""
+    params = inspect.signature(method).parameters.values()
+    names = [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD][1:]
+    described = []
+    for index, arg in enumerate(args):
+        name = names[index] if index < len(names) else None
+        described.append(REDACTED if name in SECRET_ARGS else describe(arg))
+    for key, val in kwargs.items():
+        shown = REDACTED if key in SECRET_ARGS else describe(val)
+        described.append("%s=%s" % (key, shown))
+    return ", ".join(described)
+
+
 def log_call(method):
     """Wrap a driver method so each call is logged before the body runs."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         """Log the call, then run the wrapped method."""
-        described = [describe(arg) for arg in args]
-        described += ["%s=%s" % (key, describe(val)) for key, val in kwargs.items()]
-        LOG.info("%s(%s)", method.__name__, ", ".join(described))
+        LOG.info("%s(%s)", method.__name__, describe_call(method, args, kwargs))
         return method(self, *args, **kwargs)
 
     return wrapper
@@ -84,12 +100,10 @@ def unsupported(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         """Log the call, then raise NotImplementedError."""
-        described = [describe(arg) for arg in args]
-        described += ["%s=%s" % (key, describe(val)) for key, val in kwargs.items()]
         LOG.info(
             "%s(%s) not implemented",
             method.__name__,
-            ", ".join(described),
+            describe_call(method, args, kwargs),
         )
         raise NotImplementedError("nova_bhyve does not implement %s" % method.__name__)
 
@@ -1156,16 +1170,79 @@ class BhyveDriver(driver.ComputeDriver):
     def unrescue(self, *args, **kwargs):
         """Rescue is unsupported."""
 
-    @unsupported
-    def rebuild(self, *args, **kwargs):
-        """Rebuild is unsupported."""
+    @log_call
+    def rebuild(
+        self,
+        context,
+        instance,
+        image_meta,
+        injected_files,
+        admin_password,
+        allocations,
+        bdms,
+        detach_block_devices,
+        attach_block_devices,
+        network_info=None,
+        evacuate=False,
+        block_device_info=None,
+        preserve_ephemeral=False,
+        accel_uuids=None,
+        reimage_boot_volume=False,
+    ):
+        """Rebuild the root disk of an instance from a new image."""
+        # volume-backed instances take nova's default rebuild
+        if reimage_boot_volume or root_volume(block_device_info) is not None:
+            raise NotImplementedError()
+
+        uuid = instance.uuid
+        target = zfs.instance_dataset(uuid)
+        flavor_bytes = instance.flavor.root_gb * units.Gi
+
+        # fetch the image first as a bad one must fail with the old root intact
+        images.check_acceptable(image_meta)
+        base, _size = images.ensure_cached(context, image_meta, flavor_bytes)
+
+        # need to stop the guest before detaching its disks
+        self._machine.shutdown(uuid, CONF.bhyve.shutdown_timeout_graceful)
+        detach_block_devices(context, bdms)
+        self._machine.undefine(uuid)
+
+        # replace the root zvol with a clone of the new image's base
+        zfs.destroy_volume_and_snapshots(target)
+        zfs.clone(base, target)
+        if flavor_bytes > zfs.volsize_bytes(target):
+            zfs.set_volsize(target, flavor_bytes)
+
+        block_device_info = attach_block_devices(context, instance, bdms)
+        try:
+            # recreate the local disks at the new flavor's sizes
+            if not preserve_ephemeral:
+                for dataset in zfs.local_disks(uuid):
+                    zfs.destroy_volume_and_snapshots(dataset)
+                self._sync_local_disks(instance, block_device_info)
+
+            # an iso left from before would be attached by _define_domain
+            fileutils.delete_if_exists(
+                os.path.join(CONF.instances_path, uuid, machine_pkg.CONFIG_DRIVE_NAME)
+            )
+            if configdrive.required_by(instance):
+                self._make_config_drive(
+                    instance, injected_files, admin_password, network_info
+                )
+
+            self._define_domain(instance, block_device_info, network_info)
+            self._machine.start(uuid)
+        except Exception:
+            LOG.exception("rebuild of %s failed", uuid)
+            self._disconnect_volumes(block_device_info)
+            raise
 
     @unsupported
     def trigger_crash_dump(self, *args, **kwargs):
         """Crash dump triggering is unsupported."""
 
     @unsupported
-    def set_admin_password(self, *args, **kwargs):
+    def set_admin_password(self, instance, new_pass):
         """Admin password changes on a running guest are unsupported."""
 
     @log_call
