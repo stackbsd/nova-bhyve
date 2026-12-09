@@ -9,7 +9,7 @@ from oslo_utils import units
 from nova import exception as nova_exception
 from nova import objects
 from nova_bhyve import driver as driver_mod
-from nova_bhyve import exception, images, machine
+from nova_bhyve import images, machine
 from nova_bhyve.storage import zfs
 from tests.test_boot_from_volume import make_volume_bdi
 from tests.test_local_disks import (
@@ -244,7 +244,7 @@ class ConfigDriveRebuildTestCase(RebuildTestCase):
 
 
 class RefusalTestCase(RebuildTestCase):
-    """Rebuilds refused before the guest is touched."""
+    """Rebuilds turned away before the guest is touched."""
 
     def assert_untouched(self):
         """Assert the guest is still defined with its original disks."""
@@ -256,16 +256,16 @@ class RefusalTestCase(RebuildTestCase):
             self.zfs.volumes,
         )
 
-    def test_refuses_reimage_boot_volume(self):
-        """Refuse to reimage a root volume."""
-        with self.assertRaises(exception.BhyveDriverError):
+    def test_leaves_a_reimage_to_nova(self):
+        """Hand the reimage of a root volume to nova's default rebuild."""
+        with self.assertRaises(NotImplementedError):
             self.rebuild(reimage_boot_volume=True)
         self.ensure_cached.assert_not_called()
         self.assert_untouched()
 
-    def test_refuses_a_volume_backed_instance(self):
-        """Refuse a volume-backed instance rebuilt onto its current image."""
-        with self.assertRaises(exception.BhyveDriverError):
+    def test_leaves_a_volume_backed_instance_to_nova(self):
+        """Hand a volume-backed instance to nova's default rebuild."""
+        with self.assertRaises(NotImplementedError):
             self.rebuild(block_device_info=make_volume_bdi())
         self.ensure_cached.assert_not_called()
         self.assert_untouched()

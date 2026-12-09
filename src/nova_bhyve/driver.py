@@ -1190,10 +1190,9 @@ class BhyveDriver(driver.ComputeDriver):
         reimage_boot_volume=False,
     ):
         """Rebuild the root disk of an instance from a new image."""
+        # volume-backed instances take nova's default rebuild
         if reimage_boot_volume or root_volume(block_device_info) is not None:
-            raise exception.BhyveDriverError(
-                reason="rebuilding a volume-backed instance is not supported"
-            )
+            raise NotImplementedError()
 
         uuid = instance.uuid
         target = zfs.instance_dataset(uuid)
