@@ -1,14 +1,17 @@
 """Tests for rebuilding an instance's root disk from a new image."""
 
+import os
 import unittest
 from unittest import mock
 
 from oslo_utils import units
 
+from nova import exception as nova_exception
 from nova import objects
 from nova_bhyve import driver as driver_mod
-from nova_bhyve import exception, images
+from nova_bhyve import exception, images, machine
 from nova_bhyve.storage import zfs
+from tests.test_boot_from_volume import make_volume_bdi
 from tests.test_local_disks import (
     EPH0,
     ROOT,
@@ -18,21 +21,34 @@ from tests.test_local_disks import (
     make_bdi,
     make_instance,
 )
+from tests.test_volumes import make_bdm
 
 objects.register_all()
 
 BASE = "tank/nova/images/%s@base" % "22222222-3333-4444-5555-666666666666"
 
 
-def make_image_meta():
+def make_image_meta(disk_format="raw"):
     """Return image metadata for a rebuild target."""
     return objects.ImageMeta.from_dict(
-        {"id": "22222222-3333-4444-5555-666666666666", "properties": {}}
+        {
+            "id": "22222222-3333-4444-5555-666666666666",
+            "disk_format": disk_format,
+            "properties": {},
+        }
     )
 
 
+def detach_block_devices(context, bdms, detach_root_bdm=True):
+    """Stand in for the detach callback of the compute manager."""
+
+
+def prep_block_device(context, instance, bdms):
+    """Stand in for the attach callback of the compute manager."""
+
+
 class RebuildTestCase(LocalDiskTestCase):
-    """A rebuild swaps the root zvol for a clone of the new image."""
+    """Base with a patched image cache and config drive."""
 
     def setUp(self):
         """Patch the image cache and the config drive out of the rebuild."""
@@ -41,7 +57,7 @@ class RebuildTestCase(LocalDiskTestCase):
         self.ensure_cached.return_value = (BASE, 10 * units.Gi)
         self.clone = mock.patch.object(zfs, "clone").start()
         self.destroy = mock.patch.object(zfs, "destroy_volume_and_snapshots").start()
-        mock.patch.object(
+        self.required_by = mock.patch.object(
             driver_mod.configdrive, "required_by", return_value=False
         ).start()
         self.driver._make_config_drive = mock.Mock()
@@ -51,10 +67,14 @@ class RebuildTestCase(LocalDiskTestCase):
             dataset, self.ensure_cached.return_value[1]
         )
 
-        # destroying a zvol drops it and its snapshots, as a real one would
-        self.destroy.side_effect = self._destroy
+        # a real destroy drops the zvol along with its snapshots
+        self.destroy.side_effect = self.destroy_zvol
 
-    def _destroy(self, dataset):
+        self.zfs.volumes.update(
+            {ROOT: 10 * units.Gi, EPH0: units.Gi, SWAP: 512 * units.Mi}
+        )
+
+    def destroy_zvol(self, dataset):
         """Remove a zvol and its snapshots from the fake."""
         self.zfs.snapshots = {
             name: size
@@ -68,12 +88,15 @@ class RebuildTestCase(LocalDiskTestCase):
         block_device_info = kwargs.pop(
             "block_device_info", make_bdi([("/dev/vdb", 1)], swap_mb=512)
         )
-        detach = kwargs.pop("detach_block_devices", mock.Mock())
-        attach = kwargs.pop("attach_block_devices", mock.Mock())
+        attached = kwargs.pop("attached", block_device_info)
+        image_meta = kwargs.pop("image_meta", make_image_meta())
+        detach = mock.create_autospec(detach_block_devices)
+        attach = mock.create_autospec(prep_block_device, return_value=attached)
+        self.instance = make_instance()
         self.driver.rebuild(
             None,
-            make_instance(),
-            make_image_meta(),
+            self.instance,
+            image_meta,
             [],
             "admin-pass",
             None,
@@ -87,27 +110,20 @@ class RebuildTestCase(LocalDiskTestCase):
 
 
 class RootRebuildTestCase(RebuildTestCase):
-    """The root zvol is replaced with a clone of the new image."""
-
-    def setUp(self):
-        """Give the instance a root, an ephemeral and a swap."""
-        super().setUp()
-        self.zfs.volumes.update(
-            {ROOT: 10 * units.Gi, EPH0: units.Gi, SWAP: 512 * units.Mi}
-        )
+    """Replacement of the root zvol with a clone of the new image."""
 
     def test_clones_the_new_root(self):
-        """The old root is gone and the new root is a clone at the flavor size."""
+        """Clone the new root at the flavor size."""
         self.rebuild()
         self.clone.assert_called_once_with(BASE, ROOT)
         self.assertEqual(10 * units.Gi, self.zfs.volumes[ROOT])
 
     def test_destroys_the_old_root_before_cloning(self):
-        """The old root zvol is destroyed before the new one is cloned."""
+        """Destroy the old root zvol before cloning the new one."""
         calls = []
         self.destroy.side_effect = lambda dataset: (
             calls.append(("destroy", dataset)),
-            self._destroy(dataset),
+            self.destroy_zvol(dataset),
         )
         self.clone.side_effect = lambda snapshot, dataset: (
             calls.append(("clone", dataset)),
@@ -117,79 +133,214 @@ class RootRebuildTestCase(RebuildTestCase):
         self.assertEqual([("destroy", ROOT), ("clone", ROOT)], calls)
 
     def test_grows_the_root_to_the_flavor(self):
-        """A smaller image is grown up to the flavor root size."""
+        """Grow a smaller image up to the flavor root size."""
         self.ensure_cached.return_value = (BASE, 5 * units.Gi)
         self.rebuild()
         self.assertEqual(10 * units.Gi, self.zfs.volumes[ROOT])
 
     def test_redefines_and_starts_the_guest(self):
-        """The domain is redefined and the guest is powered on."""
+        """Redefine the domain and power on the guest."""
         self.rebuild()
         spec = self.driver._machine.define.call_args.args[0]
         self.assertEqual(zfs.device_path(ROOT), spec.root_dev)
         self.driver._machine.start.assert_called_once_with(UUID)
 
-    def test_detaches_and_reattaches_the_volumes(self):
-        """Block devices are detached before and reattached after the rebuild."""
-        detach, attach = self.rebuild()
-        detach.assert_called_once()
-        attach.assert_called_once()
+
+class VolumeRebuildTestCase(RebuildTestCase):
+    """Handling of data volumes across a rebuild."""
+
+    def test_detaches_after_shutdown_and_before_undefine(self):
+        """Detach the volumes from a stopped and still defined guest."""
+        calls = mock.Mock()
+        calls.attach_mock(self.driver._machine.shutdown, "shutdown")
+        calls.attach_mock(self.driver._machine.undefine, "undefine")
+        detach = mock.create_autospec(detach_block_devices)
+        calls.attach_mock(detach, "detach")
+        self.driver.rebuild(
+            None,
+            make_instance(),
+            make_image_meta(),
+            [],
+            None,
+            None,
+            [],
+            detach,
+            mock.create_autospec(prep_block_device, return_value=make_bdi()),
+            block_device_info=make_bdi(),
+        )
+        self.assertEqual(
+            ["shutdown", "detach", "undefine"], [call[0] for call in calls.mock_calls]
+        )
+
+    def test_reattaches_with_the_instance(self):
+        """Call the attach callback with the context, instance and mappings."""
+        _detach, attach = self.rebuild()
+        attach.assert_called_once_with(None, self.instance, [])
+
+    def test_defines_the_reattached_volumes(self):
+        """Define the domain from the mappings the attach callback returns."""
+        attached = make_bdi([("/dev/vdb", 1)], swap_mb=512)
+        attached["block_device_mapping"] = [make_bdm("/dev/vdc")]
+        self.rebuild(attached=attached)
+        spec = self.driver._machine.define.call_args.args[0]
+        self.assertEqual(("vdc",), tuple(v.target_dev for v in spec.volumes))
 
 
 class LocalDiskRebuildTestCase(RebuildTestCase):
-    """The ephemeral and swap zvols follow preserve_ephemeral."""
-
-    def setUp(self):
-        """Give the instance an ephemeral and a swap zvol."""
-        super().setUp()
-        self.zfs.volumes.update(
-            {ROOT: 10 * units.Gi, EPH0: units.Gi, SWAP: 512 * units.Mi}
-        )
+    """Ephemeral and swap zvols under preserve_ephemeral."""
 
     def test_recreates_the_local_disks(self):
-        """With preserve_ephemeral false the local disks are remade."""
+        """Remake the local disks when preserve_ephemeral is false."""
+        self.zfs.snapshots[EPH0 + "@old"] = units.Gi
         self.rebuild()
         self.assertEqual(
             {EPH0: units.Gi, SWAP: 512 * units.Mi},
             {name: size for name, size in self.zfs.volumes.items() if name != ROOT},
         )
-        self.assertIn(EPH0, self.zfs.volumes)
+        self.assertEqual({}, self.zfs.snapshots)
 
     def test_preserves_the_local_disks(self):
-        """With preserve_ephemeral true the local disks are left in place."""
+        """Leave the local disks in place when preserve_ephemeral is true."""
+        self.zfs.snapshots[EPH0 + "@old"] = units.Gi
         self.rebuild(preserve_ephemeral=True)
         local = {name: size for name, size in self.zfs.volumes.items() if name != ROOT}
         self.assertEqual({EPH0: units.Gi, SWAP: 512 * units.Mi}, local)
+        self.assertIn(EPH0 + "@old", self.zfs.snapshots)
 
 
-class ReimageVolumeTestCase(RebuildTestCase):
-    """Reimaging a volume-backed root is refused."""
+class ConfigDriveRebuildTestCase(RebuildTestCase):
+    """Config drive of a rebuilt instance."""
 
-    def setUp(self):
-        """Give the instance a root zvol."""
-        super().setUp()
-        self.zfs.volumes[ROOT] = 10 * units.Gi
+    def iso_path(self):
+        """Create the instance directory and return its config drive path."""
+        directory = os.path.join(self.tmp.name, UUID)
+        os.makedirs(directory, exist_ok=True)
+        return os.path.join(directory, machine.CONFIG_DRIVE_NAME)
+
+    def test_builds_a_required_config_drive(self):
+        """Build the config drive with the new password when one is required."""
+        self.required_by.return_value = True
+        self.rebuild()
+        self.driver._make_config_drive.assert_called_once_with(
+            self.instance, [], "admin-pass", None
+        )
+
+    def test_builds_no_config_drive_unless_required(self):
+        """Skip the config drive for an instance that does not use one."""
+        self.rebuild()
+        self.driver._make_config_drive.assert_not_called()
+        spec = self.driver._machine.define.call_args.args[0]
+        self.assertIsNone(spec.iso_path)
+
+    def test_removes_a_stale_config_drive(self):
+        """Remove the previous iso so that it is not attached again."""
+        path = self.iso_path()
+        with open(path, "w") as handle:
+            handle.write("old")
+        self.rebuild()
+        self.assertFalse(os.path.exists(path))
+        spec = self.driver._machine.define.call_args.args[0]
+        self.assertIsNone(spec.iso_path)
+
+
+class RefusalTestCase(RebuildTestCase):
+    """Rebuilds refused before the guest is touched."""
+
+    def assert_untouched(self):
+        """Assert the guest is still defined with its original disks."""
+        self.driver._machine.shutdown.assert_not_called()
+        self.driver._machine.undefine.assert_not_called()
+        self.clone.assert_not_called()
+        self.assertEqual(
+            {ROOT: 10 * units.Gi, EPH0: units.Gi, SWAP: 512 * units.Mi},
+            self.zfs.volumes,
+        )
 
     def test_refuses_reimage_boot_volume(self):
-        """A reimage of a volume-backed root raises before touching zfs."""
+        """Refuse to reimage a root volume."""
         with self.assertRaises(exception.BhyveDriverError):
             self.rebuild(reimage_boot_volume=True)
         self.ensure_cached.assert_not_called()
-        self.clone.assert_not_called()
-        self.assertEqual({ROOT: 10 * units.Gi}, self.zfs.volumes)
+        self.assert_untouched()
 
+    def test_refuses_a_volume_backed_instance(self):
+        """Refuse a volume-backed instance rebuilt onto its current image."""
+        with self.assertRaises(exception.BhyveDriverError):
+            self.rebuild(block_device_info=make_volume_bdi())
+        self.ensure_cached.assert_not_called()
+        self.assert_untouched()
 
-class RollbackTestCase(RebuildTestCase):
-    """A failed rebuild leaves no new root or local disks behind."""
+    def test_refuses_an_unsupported_image_format(self):
+        """Refuse an image in a format the driver cannot boot."""
+        with self.assertRaises(nova_exception.ImageUnacceptable):
+            self.rebuild(image_meta=make_image_meta(disk_format="vmdk"))
+        self.ensure_cached.assert_not_called()
+        self.assert_untouched()
 
-    def test_a_failed_start_leaves_no_root(self):
-        """A start that fails removes the cloned root and the local disks."""
-        self.zfs.volumes.update({ROOT: 10 * units.Gi, EPH0: units.Gi})
-        self.driver._machine.start.side_effect = RuntimeError("start failed")
+    def test_a_failed_image_fetch_leaves_the_guest_alone(self):
+        """Keep the guest and its disks when the image cannot be cached."""
+        self.ensure_cached.side_effect = RuntimeError("download failed")
         with self.assertRaises(RuntimeError):
             self.rebuild()
-        self.assertNotIn(ROOT, self.zfs.volumes)
-        self.assertNotIn(EPH0, self.zfs.volumes)
+        self.assert_untouched()
+
+
+class FailureTestCase(RebuildTestCase):
+    """Rebuilds that fail after the root is replaced."""
+
+    def setUp(self):
+        """Fail the start of the rebuilt guest."""
+        super().setUp()
+        self.driver._machine.start.side_effect = RuntimeError("start failed")
+        self.driver._disconnect_volume = mock.Mock()
+
+    def test_a_failed_start_keeps_the_disks(self):
+        """Keep the new root and the local disks when the start fails."""
+        with self.assertRaises(RuntimeError):
+            self.rebuild(preserve_ephemeral=True)
+        self.assertEqual(
+            {ROOT: 10 * units.Gi, EPH0: units.Gi, SWAP: 512 * units.Mi},
+            self.zfs.volumes,
+        )
+
+    def test_a_failed_start_disconnects_the_volumes(self):
+        """Log out of the reattached volumes when the start fails."""
+        attached = make_bdi()
+        attached["block_device_mapping"] = [make_bdm("/dev/vdb")]
+        with self.assertRaises(RuntimeError):
+            self.rebuild(attached=attached)
+        self.driver._disconnect_volume.assert_called_once_with(
+            attached["block_device_mapping"][0]["connection_info"]
+        )
+
+
+class CallLoggingTestCase(RebuildTestCase):
+    """Secrets in the logged driver calls."""
+
+    def test_rebuild_does_not_log_the_password(self):
+        """Redact the admin password passed by position."""
+        with self.assertLogs(driver_mod.LOG.logger, "INFO") as logs:
+            self.rebuild()
+        self.assertNotIn("admin-pass", "\n".join(logs.output))
+        self.assertIn(driver_mod.REDACTED, "\n".join(logs.output))
+
+    def test_redacts_secret_keyword_arguments(self):
+        """Redact the password and injected files passed by keyword."""
+        described = driver_mod.describe_call(
+            driver_mod.BhyveDriver.rebuild,
+            (),
+            {"admin_password": "s3cret", "injected_files": [("/a", "b")], "bdms": []},
+        )
+        self.assertEqual(
+            "admin_password=<redacted>, injected_files=<redacted>, bdms=[]", described
+        )
+
+    def test_set_admin_password_does_not_log_the_password(self):
+        """Redact the password in the refusal of a password change."""
+        with self.assertLogs(driver_mod.LOG.logger, "INFO") as logs:
+            with self.assertRaises(NotImplementedError):
+                self.driver.set_admin_password(make_instance(), "s3cret")
+        self.assertNotIn("s3cret", "\n".join(logs.output))
 
 
 if __name__ == "__main__":
